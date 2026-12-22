@@ -1,0 +1,157 @@
+namespace uuid
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_uuid_roundtrip(u: Uuid) -> Uuid fails { ParseError } {
+    let buf: [u8; 36] = [0u8; 36]
+    u.write_hyphenated(mut buf)
+    Uuid.parse_bytes(buf)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_ulid_roundtrip(u: Ulid) -> Ulid fails { ParseError } {
+    let buf: [u8; 26] = [0u8; 26]
+    u.write_into(mut buf)
+    Ulid.parse_bytes(buf)?
+}
+
+test "RFC 9562 UUIDv5 test vector (NS_DNS + www.example.com)" {
+    let name: [u8] = "www.example.com"
+    let u = Uuid.v5(NS_DNS, name)
+    assert u.version() == 5u8
+    assert u.is_rfc_variant()
+    assert u.to_str() == "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+}
+
+test "UUID parsing supports hyphenated, simple, braced, urn, and mixed case" {
+    let canonical = Uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8")?
+    assert canonical == NS_DNS
+    assert Uuid.parse("6BA7B810-9DAD-11D1-80B4-00C04FD430C8")? == NS_DNS
+    assert Uuid.parse("6ba7b8109dad11d180b400c04fd430c8")? == NS_DNS
+    assert Uuid.parse("{6ba7b810-9dad-11d1-80b4-00c04fd430c8}")? == NS_DNS
+    assert Uuid.parse("urn:uuid:6ba7b810-9dad-11d1-80b4-00c04fd430c8")? == NS_DNS
+    assert Uuid.parse("URN:UUID:6BA7B810-9DAD-11D1-80B4-00C04FD430C8")? == NS_DNS
+    assert canonical.to_simple_str() == "6ba7b8109dad11d180b400c04fd430c8"
+}
+
+test "UUID parsing rejects malformed inputs with typed errors" {
+    let bad_len = try {
+        let _ = Uuid.parse("1234")?
+        false
+    } catch {
+        ParseError.InvalidLength { got } => got == 4u64,
+        ParseError.InvalidChar { .. } | ParseError.InvalidHyphen { .. } | ParseError.Overflow => false,
+    }
+    let bad_hex = try {
+        let _ = Uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430cz")?
+        false
+    } catch {
+        ParseError.InvalidChar { index, .. } => index == 35u64,
+        ParseError.InvalidLength { .. } | ParseError.InvalidHyphen { .. } | ParseError.Overflow => false,
+    }
+    let bad_hyp = try {
+        let _ = Uuid.parse("6ba7b810_9dad-11d1-80b4-00c04fd430c8")?
+        false
+    } catch {
+        ParseError.InvalidHyphen { index } => index == 8u64,
+        ParseError.InvalidLength { .. } | ParseError.InvalidChar { .. } | ParseError.Overflow => false,
+    }
+    assert bad_len && bad_hex && bad_hyp
+}
+
+test "UUIDv7 timestamp extraction and ordering" {
+    let a = Uuid.v7_from_parts(1_700_000_000_000u64, 0x001u64, 1u64)
+    let b = Uuid.v7_from_parts(1_700_000_000_001u64, 0x000u64, 0u64)
+    assert a.version() == 7u8 && a.is_rfc_variant()
+    assert a.timestamp_ms() == 1_700_000_000_000u64
+    assert a < b
+    assert a.to_str() < b.to_str()
+}
+
+test "MonotonicV7 is strictly increasing within same ms and across rollover" {
+    let gen = MonotonicV7.new()
+    let prev = gen.next_at(1_735_000_000_000u64, 0x0FFEu64, 1u64)
+    for i in 0u64..5_000u64 {
+        let cur = gen.next_at(1_735_000_000_000u64, 0u64, i)
+        assert cur > prev
+        assert cur.to_str() > prev.to_str()
+        prev = cur
+    }
+    assert prev.timestamp_ms() >= 1_735_000_000_001u64
+}
+
+test "ULID Crockford Base32 encoding, case-insensitive/I-L-O parsing, and overflow" {
+    let u = Ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")?
+    assert u.to_str() == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    assert u.timestamp_ms() == 1_469_922_850_259u64
+    // Crockford aliasing: o->0, i/l->1, lowercase
+    let aliased = Ulid.parse("o1arz3ndektsv4rrffq69g5fav")?
+    let aliased2 = Ulid.parse("0larz3ndektsv4rrffq69g5fav")?
+    let aliased3 = Ulid.parse("0iarz3ndektsv4rrffq69g5fav")?
+    assert aliased == u && aliased2 == u && aliased3 == u
+    // 128-bit overflow (> 7ZZZZ...) must fail with Overflow
+    let ov = try {
+        let _ = Ulid.parse("80000000000000000000000000")?
+        false
+    } catch {
+        ParseError.Overflow => true,
+        ParseError.InvalidLength { .. } | ParseError.InvalidChar { .. } | ParseError.InvalidHyphen { .. } => false,
+    }
+    assert ov
+    // Zero-cost UUID <-> ULID conversion preserves all 128 bits
+    assert u.to_uuid().to_ulid() == u
+}
+
+test "MonotonicUlid increments strictly within same ms" {
+    let gen = MonotonicUlid.new()
+    let a = gen.next_at(1_735_000_000_000u64, 0x1234u64, 0xFFFF_FFFF_FFFF_FFFEu64)?
+    let b = gen.next_at(1_735_000_000_000u64, 0u64, 0u64)?
+    let c = gen.next_at(1_735_000_000_000u64, 0u64, 0u64)?
+    assert a < b && b < c
+    assert a.to_str() < b.to_str() && b.to_str() < c.to_str()
+}
+
+test "deterministic generation via Blood Clock + Random effects" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let a = Uuid.v4()?
+        let b = Uuid.v7()?
+        let c = Ulid.new()?
+        let n = nanoid21()?
+        assert a.version() == 4u8 && a.is_rfc_variant()
+        assert b.version() == 7u8 && b.is_rfc_variant()
+        assert c.to_str().len() == 26u64
+        assert n.len() == 21u64
+    }
+}
+
+test "strictly zero heap allocations on parse and format" {
+    let u = Uuid { hi: 0x0194b8f2_7c3a_7d1eu64, lo: 0x9a4b_6c2d8e1f0a3bu64 }
+    assert zero_alloc_uuid_roundtrip(u)? == u
+    let l = Ulid.from_parts(1_735_000_000_000u64, 0xBEEFu64, 0xCAFE_BABE_DEAD_1234u64)
+    assert zero_alloc_ulid_roundtrip(l)? == l
+}
+
+test "property: UUID and ULID round-trip and ordering" (seed: u64, mut t: std.Tape) {
+    let hi1 = t.draw<u64>()
+    let lo1 = t.draw<u64>()
+    let hi2 = t.draw<u64>()
+    let lo2 = t.draw<u64>()
+
+    let u1 = Uuid { hi: hi1, lo: lo1 }
+    let u2 = Uuid { hi: hi2, lo: lo2 }
+    assert Uuid.from_bytes(u1.to_bytes()) == u1
+    assert Uuid.parse(u1.to_str())? == u1
+    assert Uuid.parse(u1.to_simple_str())? == u1
+    assert (u1 < u2) == (u1.to_str() < u2.to_str())
+
+    let l1 = Ulid { hi: hi1, lo: lo1 }
+    let l2 = Ulid { hi: hi2, lo: lo2 }
+    assert Ulid.parse(l1.to_str())? == l1
+    assert (l1 < l2) == (l1.to_str() < l2.to_str())
+}
+
+test "property: arbitrary bytes never trap UUID or ULID parsers" (seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(64u64)
+    let _ = try { let _ = Uuid.parse_bytes(raw.view_of())?; true } catch { ParseError.InvalidLength { .. } | ParseError.InvalidChar { .. } | ParseError.InvalidHyphen { .. } | ParseError.Overflow => false }
+    let _ = try { let _ = Ulid.parse_bytes(raw.view_of())?; true } catch { ParseError.InvalidLength { .. } | ParseError.InvalidChar { .. } | ParseError.InvalidHyphen { .. } | ParseError.Overflow => false }
+    assert true
+}

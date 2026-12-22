@@ -1,0 +1,827 @@
+/// High-performance, zero-allocation UUID (v4, v5, v7), ULID, and NanoID library for Blood.
+///
+/// - `Uuid` and `Ulid` are 16-byte inline value types (`hi: u64, lo: u64`, big-endian), so
+///   derived `Ord` matches canonical lexicographic and chronological ordering for UUIDv7 and ULID.
+/// - Parsing, formatting, and UUIDv5 hashing are pure and require zero host capabilities.
+/// - Random/time constructors declare explicit `needs { std.sys.Random }` / `needs { std.sys.Clock }`
+///   so callers can test deterministically via `provide { std.sys.Clock.Fixed, std.sys.Random.Fixed }`.
+namespace uuid
+
+// ---------------------------------------------------------------------------
+// Error types
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum ParseError {
+    InvalidLength { got: u64 },
+    InvalidChar { index: u64, byte: u8 },
+    InvalidHyphen { index: u64 },
+    Overflow,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub struct ClockOverflow {}
+
+// ---------------------------------------------------------------------------
+// Const lookup tables (branchless decode/encode, zero heap allocations)
+// ---------------------------------------------------------------------------
+
+const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+// 256-byte ASCII -> hex nibble LUT (0xFF = invalid)
+const HEX_LUT: [u8; 256] = [
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+    0x08u8, 0x09u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8, 0x0Fu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+const CROCKFORD: [u8; 32] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    'G', 'H', 'J', 'K', 'M', 'N', 'P', 'Q',
+    'R', 'S', 'T', 'V', 'W', 'X', 'Y', 'Z',
+]
+
+// 256-byte ASCII -> Crockford Base32 LUT (case-insensitive, I/L->1, O->0, 0xFF = invalid)
+const CROCKFORD_LUT: [u8; 256] = [
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // '0'..'9' (48..57)
+    0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+    8u8, 9u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // '@' (64), 'A'..'O' (65..79)
+    0xFFu8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    17u8, 1u8, 18u8, 19u8, 1u8, 20u8, 21u8, 0u8,
+    // 'P'..'Z' (80..90), 91..95
+    22u8, 23u8, 24u8, 25u8, 26u8, 0xFFu8, 27u8, 28u8,
+    29u8, 30u8, 31u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    // '`' (96), 'a'..'o' (97..111)
+    0xFFu8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    17u8, 1u8, 18u8, 19u8, 1u8, 20u8, 21u8, 0u8,
+    // 'p'..'z' (112..122), 123..127
+    22u8, 23u8, 24u8, 25u8, 26u8, 0xFFu8, 27u8, 28u8,
+    29u8, 30u8, 31u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+]
+
+const NANOID_ALPHABET: [u8; 64] = [
+    '_', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l',
+    'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x',
+    'y', 'z', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J',
+    'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V',
+    'W', 'X', 'Y', 'Z',
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn load_be64(bytes: [u8], off: u64) -> u64 {
+    (bytes[off].to_u64() << 56u64)
+        | (bytes[off + 1u64].to_u64() << 48u64)
+        | (bytes[off + 2u64].to_u64() << 40u64)
+        | (bytes[off + 3u64].to_u64() << 32u64)
+        | (bytes[off + 4u64].to_u64() << 24u64)
+        | (bytes[off + 5u64].to_u64() << 16u64)
+        | (bytes[off + 6u64].to_u64() << 8u64)
+        | bytes[off + 7u64].to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn store_be64(v: u64, mut dst: [u8], off: u64) {
+    dst[off] = (v >> 56u64).to_u8()
+    dst[off + 1u64] = (v >> 48u64).to_u8()
+    dst[off + 2u64] = (v >> 40u64).to_u8()
+    dst[off + 3u64] = (v >> 32u64).to_u8()
+    dst[off + 4u64] = (v >> 24u64).to_u8()
+    dst[off + 5u64] = (v >> 16u64).to_u8()
+    dst[off + 6u64] = (v >> 8u64).to_u8()
+    dst[off + 7u64] = v.to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_hex_u16(v: u64, mut dst: [u8], pos: u64) {
+    dst[pos] = HEX_LOWER[(v >> 12u64) & 0xFu64]
+    dst[pos + 1u64] = HEX_LOWER[(v >> 8u64) & 0xFu64]
+    dst[pos + 2u64] = HEX_LOWER[(v >> 4u64) & 0xFu64]
+    dst[pos + 3u64] = HEX_LOWER[v & 0xFu64]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn write_hex_u32(v: u64, mut dst: [u8], pos: u64) {
+    write_hex_u16(v >> 16u64, mut dst, pos)
+    write_hex_u16(v & 0xFFFFu64, mut dst, pos + 4u64)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn decode_hex4(raw: [u8], pos: u64, mut bad: u8) -> u64 {
+    let a = HEX_LUT[raw[pos].to_u64()]
+    let b = HEX_LUT[raw[pos + 1u64].to_u64()]
+    let c = HEX_LUT[raw[pos + 2u64].to_u64()]
+    let d = HEX_LUT[raw[pos + 3u64].to_u64()]
+    bad = bad | a | b | c | d
+    (a.to_u64() << 12u64) | (b.to_u64() << 8u64) | (c.to_u64() << 4u64) | d.to_u64()
+}
+
+@cold
+priv fn find_first_bad_hex(raw: [u8], start: u64, hyphenated: bool) -> ParseError {
+    let limit = if hyphenated { 36u64 } else { 32u64 }
+    for off in 0u64..limit {
+        if hyphenated && (off == 8u64 || off == 13u64 || off == 18u64 || off == 23u64) { continue }
+        let idx = start + off
+        if HEX_LUT[raw[idx].to_u64()] == 0xFFu8 {
+            return ParseError.InvalidChar { index: idx, byte: raw[idx] }
+        }
+    }
+    ParseError.InvalidChar { index: start, byte: raw[start] }
+}
+
+@cold
+priv fn find_first_bad_crockford(raw: [u8]) -> ParseError {
+    for i in 0u64..26u64 {
+        if CROCKFORD_LUT[raw[i].to_u64()] == 0xFFu8 {
+            return ParseError.InvalidChar { index: i, byte: raw[i] }
+        }
+    }
+    ParseError.InvalidChar { index: 0u64, byte: raw[0] }
+}
+
+priv fn ascii_slice_to_str(buf: [u8]) -> str {
+    let out = ""
+    for i in 0u64..buf.len() {
+        let ch: [u8; 1] = [buf[i]]
+        // All emitted bytes are pure 7-bit ASCII from HEX_LOWER / CROCKFORD / NANOID_ALPHABET.
+        let piece = try { std.text.from_utf8_slice(ch)? } catch { std.Malformed { .. } => "?" }
+        out.push(piece)
+    }
+    out
+}
+
+@inline(always)
+priv fn bytes_ascii_to_str(buf: [u8]) -> str {
+    try { std.text.from_utf8_slice(buf)? } catch { std.Malformed { .. } => ascii_slice_to_str(buf) }
+}
+
+@inline(always)
+priv fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+// ---------------------------------------------------------------------------
+// Uuid (RFC 9562 — 16 bytes inline, big-endian)
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub struct Uuid {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+impl std.Show for Uuid {
+    fn show(u: Uuid, mut out: str) {
+        out.push(u.to_str())
+    }
+}
+
+/// Nil UUID (`00000000-0000-0000-0000-000000000000`).
+pub const NIL: Uuid = Uuid { hi: 0u64, lo: 0u64 }
+
+/// Max UUID (`ffffffff-ffff-ffff-ffff-ffffffffffff`).
+pub const MAX: Uuid = Uuid { hi: 0xFFFF_FFFF_FFFF_FFFFu64, lo: 0xFFFF_FFFF_FFFF_FFFFu64 }
+
+/// RFC 9562 DNS namespace (`6ba7b810-9dad-11d1-80b4-00c04fd430c8`).
+pub const NS_DNS: Uuid = Uuid { hi: 0x6ba7b810_9dad_11d1u64, lo: 0x80b4_00c04fd430c8u64 }
+
+/// RFC 9562 URL namespace (`6ba7b811-9dad-11d1-80b4-00c04fd430c8`).
+pub const NS_URL: Uuid = Uuid { hi: 0x6ba7b811_9dad_11d1u64, lo: 0x80b4_00c04fd430c8u64 }
+
+/// RFC 9562 OID namespace (`6ba7b812-9dad-11d1-80b4-00c04fd430c8`).
+pub const NS_OID: Uuid = Uuid { hi: 0x6ba7b812_9dad_11d1u64, lo: 0x80b4_00c04fd430c8u64 }
+
+/// RFC 9562 X.500 DN namespace (`6ba7b814-9dad-11d1-80b4-00c04fd430c8`).
+pub const NS_X500: Uuid = Uuid { hi: 0x6ba7b814_9dad_11d1u64, lo: 0x80b4_00c04fd430c8u64 }
+
+/// Construct a UUID from 16 big-endian bytes.
+pub fn Uuid.from_bytes(bytes: [u8; 16]) -> Uuid {
+    Uuid {
+        hi: load_be64(bytes, 0u64),
+        lo: load_be64(bytes, 8u64),
+    }
+}
+
+/// Construct a UUID from a 16-byte slice.
+pub fn Uuid.from_slice(bytes: [u8]) -> Uuid fails { ParseError } {
+    if bytes.len() != 16u64 { fail ParseError.InvalidLength { got: bytes.len() } }
+    Uuid {
+        hi: load_be64(bytes, 0u64),
+        lo: load_be64(bytes, 8u64),
+    }
+}
+
+/// Convert a UUID to 16 big-endian bytes (zero heap allocations).
+pub fn Uuid.to_bytes(u: Uuid) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    store_be64(u.hi, mut out, 0u64)
+    store_be64(u.lo, mut out, 8u64)
+    out
+}
+
+/// Returns the 4-bit version nibble (e.g. `4`, `5`, `7`).
+pub fn Uuid.version(u: Uuid) -> u8 {
+    ((u.hi >> 12u64) & 0xFu64).to_u8()
+}
+
+/// Returns true if the UUID carries the standard RFC 9562 variant (`10xx`).
+pub fn Uuid.is_rfc_variant(u: Uuid) -> bool {
+    (u.lo >> 62u64) == 2u64
+}
+
+/// Extracts the 48-bit Unix millisecond timestamp from a UUIDv7.
+pub fn Uuid.timestamp_ms(u: Uuid) -> u64 {
+    u.hi >> 16u64
+}
+
+/// Zero-cost conversion to an equivalent 128-bit ULID.
+pub fn Uuid.to_ulid(u: Uuid) -> Ulid {
+    Ulid { hi: u.hi, lo: u.lo }
+}
+
+/// Construct a UUIDv4 from 128 raw random bits (sets RFC 9562 version=4 and variant=10).
+pub fn Uuid.v4_from_parts(rand_hi: u64, rand_lo: u64) -> Uuid {
+    let hi = (rand_hi & 0xFFFF_FFFF_FFFF_0FFFu64) | 0x0000_0000_0000_4000u64
+    let lo = (rand_lo & 0x3FFF_FFFF_FFFF_FFFFu64) | 0x8000_0000_0000_0000u64
+    Uuid { hi, lo }
+}
+
+/// Generate a random UUIDv4 using `std.sys.Random`.
+pub fn Uuid.v4() -> Uuid needs { std.sys.Random } fails { std.os.Errno } {
+    let r = std.sys.Random.bytes(16u64)?
+    let b = r.view_of()
+    Uuid.v4_from_parts(load_be64(b, 0u64), load_be64(b, 8u64))
+}
+
+/// Construct a deterministic UUIDv5 (SHA-1) from a namespace UUID and raw name bytes.
+pub fn Uuid.v5(ns: Uuid, name: [u8]) -> Uuid {
+    let buf = std.bytes.Bytes.with_capacity(16u64 + name.len())
+    let ns_bytes = ns.to_bytes()
+    buf.push_bytes(ns_bytes)
+    buf.push_bytes(name)
+    let digest = std.crypto.sha1(buf.view_of())
+    let raw_hi = load_be64(digest, 0u64)
+    let raw_lo = load_be64(digest, 8u64)
+    let hi = (raw_hi & 0xFFFF_FFFF_FFFF_0FFFu64) | 0x0000_0000_0000_5000u64
+    let lo = (raw_lo & 0x3FFF_FFFF_FFFF_FFFFu64) | 0x8000_0000_0000_0000u64
+    Uuid { hi, lo }
+}
+
+/// Construct a UUIDv7 from a 48-bit Unix millisecond timestamp, 12-bit `rand_a`, and 62-bit `rand_b`.
+pub fn Uuid.v7_from_parts(unix_ms: u64, rand_a: u64, rand_b: u64) -> Uuid {
+    let hi = ((unix_ms & 0x0000_FFFF_FFFF_FFFFu64) << 16u64)
+        | 0x7000u64
+        | (rand_a & 0x0FFFu64)
+    let lo = 0x8000_0000_0000_0000u64 | (rand_b & 0x3FFF_FFFF_FFFF_FFFFu64)
+    Uuid { hi, lo }
+}
+
+/// Generate a time-ordered UUIDv7 using `std.sys.Clock` and `std.sys.Random`.
+pub fn Uuid.v7() -> Uuid needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let ms = wall_ms()
+    let r = std.sys.Random.bytes(10u64)?
+    let b = r.view_of()
+    let rand_a = (b[0].to_u64() << 4u64) | (b[1].to_u64() >> 4u64)
+    let rand_b = load_be64(b, 2u64)
+    Uuid.v7_from_parts(ms, rand_a, rand_b)
+}
+
+/// Format a UUID as 36 lowercase hyphenated ASCII bytes directly into `dst` (zero allocations).
+@overflow(wrap)
+pub fn Uuid.write_hyphenated(u: Uuid, mut dst: [u8]) requires dst.len() >= 36u64 {
+    write_hex_u32(u.hi >> 32u64, mut dst, 0u64)
+    dst[8] = '-'
+    write_hex_u16((u.hi >> 16u64) & 0xFFFFu64, mut dst, 9u64)
+    dst[13] = '-'
+    write_hex_u16(u.hi & 0xFFFFu64, mut dst, 14u64)
+    dst[18] = '-'
+    write_hex_u16(u.lo >> 48u64, mut dst, 19u64)
+    dst[23] = '-'
+    write_hex_u16((u.lo >> 32u64) & 0xFFFFu64, mut dst, 24u64)
+    write_hex_u32(u.lo & 0xFFFF_FFFFu64, mut dst, 28u64)
+}
+
+/// Format a UUID as 32 lowercase compact hex bytes directly into `dst` (zero allocations).
+@overflow(wrap)
+pub fn Uuid.write_simple(u: Uuid, mut dst: [u8]) requires dst.len() >= 32u64 {
+    write_hex_u32(u.hi >> 32u64, mut dst, 0u64)
+    write_hex_u32(u.hi & 0xFFFF_FFFFu64, mut dst, 8u64)
+    write_hex_u32(u.lo >> 32u64, mut dst, 16u64)
+    write_hex_u32(u.lo & 0xFFFF_FFFFu64, mut dst, 24u64)
+}
+
+/// Format a UUID as canonical 36-char lowercase hyphenated `str`.
+pub fn Uuid.to_str(u: Uuid) -> str {
+    let buf: [u8; 36] = [0u8; 36]
+    u.write_hyphenated(mut buf)
+    bytes_ascii_to_str(buf)
+}
+
+/// Format a UUID as 32-char compact hex `str` (no hyphens).
+pub fn Uuid.to_simple_str(u: Uuid) -> str {
+    let buf: [u8; 32] = [0u8; 32]
+    u.write_simple(mut buf)
+    bytes_ascii_to_str(buf)
+}
+
+/// Parse a UUID from ASCII bytes (accepts hyphenated 36B, simple 32B, `{braced}` 38B, or `urn:uuid:` 45B).
+/// Branchless 256-byte LUT hot path; strictly zero heap allocations.
+@overflow(wrap)
+pub fn Uuid.parse_bytes(raw: [u8]) -> Uuid fails { ParseError } {
+    let len = raw.len()
+    let start: u64 = 0u64
+    let inner_len: u64 = len
+
+    if len == 45u64 {
+        if !((raw[0] == 'u' || raw[0] == 'U')
+            && (raw[1] == 'r' || raw[1] == 'R')
+            && (raw[2] == 'n' || raw[2] == 'N')
+            && raw[3] == ':'
+            && (raw[4] == 'u' || raw[4] == 'U')
+            && (raw[5] == 'u' || raw[5] == 'U')
+            && (raw[6] == 'i' || raw[6] == 'I')
+            && (raw[7] == 'd' || raw[7] == 'D')
+            && raw[8] == ':')
+        {
+            fail ParseError.InvalidChar { index: 0u64, byte: raw[0] }
+        }
+        start = 9u64
+        inner_len = 36u64
+    } else if len == 38u64 {
+        if raw[0] != '{' { fail ParseError.InvalidChar { index: 0u64, byte: raw[0] } }
+        if raw[37] != '}' { fail ParseError.InvalidChar { index: 37u64, byte: raw[37] } }
+        start = 1u64
+        inner_len = 36u64
+    }
+
+    if inner_len == 36u64 {
+        if raw[start + 8u64] != '-' { fail ParseError.InvalidHyphen { index: start + 8u64 } }
+        if raw[start + 13u64] != '-' { fail ParseError.InvalidHyphen { index: start + 13u64 } }
+        if raw[start + 18u64] != '-' { fail ParseError.InvalidHyphen { index: start + 18u64 } }
+        if raw[start + 23u64] != '-' { fail ParseError.InvalidHyphen { index: start + 23u64 } }
+
+        let bad: u8 = 0u8
+        let p0 = decode_hex4(raw, start, mut bad)
+        let p1 = decode_hex4(raw, start + 4u64, mut bad)
+        let p2 = decode_hex4(raw, start + 9u64, mut bad)
+        let p3 = decode_hex4(raw, start + 14u64, mut bad)
+        let p4 = decode_hex4(raw, start + 19u64, mut bad)
+        let p5 = decode_hex4(raw, start + 24u64, mut bad)
+        let p6 = decode_hex4(raw, start + 28u64, mut bad)
+        let p7 = decode_hex4(raw, start + 32u64, mut bad)
+        if (bad & 0x80u8) != 0u8 { fail find_first_bad_hex(raw, start, true) }
+
+        let hi = (p0 << 48u64) | (p1 << 32u64) | (p2 << 16u64) | p3
+        let lo = (p4 << 48u64) | (p5 << 32u64) | (p6 << 16u64) | p7
+        return Uuid { hi, lo }
+    }
+
+    if inner_len == 32u64 {
+        let bad: u8 = 0u8
+        let p0 = decode_hex4(raw, start, mut bad)
+        let p1 = decode_hex4(raw, start + 4u64, mut bad)
+        let p2 = decode_hex4(raw, start + 8u64, mut bad)
+        let p3 = decode_hex4(raw, start + 12u64, mut bad)
+        let p4 = decode_hex4(raw, start + 16u64, mut bad)
+        let p5 = decode_hex4(raw, start + 20u64, mut bad)
+        let p6 = decode_hex4(raw, start + 24u64, mut bad)
+        let p7 = decode_hex4(raw, start + 28u64, mut bad)
+        if (bad & 0x80u8) != 0u8 { fail find_first_bad_hex(raw, start, false) }
+
+        let hi = (p0 << 48u64) | (p1 << 32u64) | (p2 << 16u64) | p3
+        let lo = (p4 << 48u64) | (p5 << 32u64) | (p6 << 16u64) | p7
+        return Uuid { hi, lo }
+    }
+
+    fail ParseError.InvalidLength { got: len }
+}
+
+/// Parse a UUID from `str`. Strictly zero heap allocations.
+pub fn Uuid.parse(s: str) -> Uuid fails { ParseError } {
+    let b: [u8] = s
+    Uuid.parse_bytes(b)?
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic UUIDv7 Generator (strictly increasing even within same ms)
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy)
+pub struct MonotonicV7 {
+    priv last_ms: u64,
+    priv last_seq: u64,
+}
+
+pub fn MonotonicV7.new() -> MonotonicV7 {
+    MonotonicV7 { last_ms: 0u64, last_seq: 0u64 }
+}
+
+/// Generate the next strictly monotonic UUIDv7 for explicit `(unix_ms, rand_a, rand_b)`.
+pub fn MonotonicV7.next_at(
+    mut g: MonotonicV7,
+    unix_ms: u64,
+    rand_a: u64,
+    rand_b: u64,
+) -> Uuid {
+    let ms = unix_ms & 0x0000_FFFF_FFFF_FFFFu64
+    let seq: u64 = 0u64
+    if ms > g.last_ms {
+        g.last_ms = ms
+        seq = rand_a & 0x07FFu64
+        g.last_seq = seq
+    } else {
+        if g.last_seq < 0x0FFFu64 {
+            g.last_seq += 1u64
+            seq = g.last_seq
+        } else {
+            g.last_ms = (g.last_ms + 1u64) & 0x0000_FFFF_FFFF_FFFFu64
+            g.last_seq = 0u64
+            seq = 0u64
+        }
+    }
+    Uuid.v7_from_parts(g.last_ms, seq, rand_b)
+}
+
+/// Generate the next strictly monotonic UUIDv7 using `std.sys.Clock` and `std.sys.Random`.
+pub fn MonotonicV7.next(mut g: MonotonicV7) -> Uuid needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let ms = wall_ms()
+    let r = std.sys.Random.bytes(10u64)?
+    let b = r.view_of()
+    let rand_a = (b[0].to_u64() << 4u64) | (b[1].to_u64() >> 4u64)
+    let rand_b = load_be64(b, 2u64)
+    g.next_at(ms, rand_a, rand_b)
+}
+
+// ---------------------------------------------------------------------------
+// Ulid (Crockford Base32 — 16 bytes inline, 26-char canonical encoding)
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy, std.Eq, std.Ord, std.Hash)
+pub struct Ulid {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+impl std.Show for Ulid {
+    fn show(u: Ulid, mut out: str) {
+        out.push(u.to_str())
+    }
+}
+
+/// Construct a ULID from a 48-bit Unix millisecond timestamp and 80 bits of randomness (`rand_hi16`, `rand_lo64`).
+pub fn Ulid.from_parts(unix_ms: u64, rand_hi16: u64, rand_lo64: u64) -> Ulid {
+    let hi = ((unix_ms & 0x0000_FFFF_FFFF_FFFFu64) << 16u64) | (rand_hi16 & 0xFFFFu64)
+    Ulid { hi, lo: rand_lo64 }
+}
+
+/// Generate a fresh ULID using `std.sys.Clock` and `std.sys.Random`.
+pub fn Ulid.new() -> Ulid needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let ms = wall_ms()
+    let r = std.sys.Random.bytes(10u64)?
+    let b = r.view_of()
+    let rand_hi16 = (b[0].to_u64() << 8u64) | b[1].to_u64()
+    let rand_lo64 = load_be64(b, 2u64)
+    Ulid.from_parts(ms, rand_hi16, rand_lo64)
+}
+
+/// Extract the 48-bit Unix millisecond timestamp from a ULID.
+pub fn Ulid.timestamp_ms(u: Ulid) -> u64 {
+    u.hi >> 16u64
+}
+
+/// Zero-cost conversion to an equivalent 128-bit UUID.
+pub fn Ulid.to_uuid(u: Ulid) -> Uuid {
+    Uuid { hi: u.hi, lo: u.lo }
+}
+
+/// Format a ULID into 26 Crockford Base32 ASCII bytes in `dst` (zero heap allocations).
+@overflow(wrap)
+pub fn Ulid.write_into(u: Ulid, mut dst: [u8]) requires dst.len() >= 26u64 {
+    let hi = u.hi
+    let lo = u.lo
+    let ts = hi >> 16u64
+    dst[0] = CROCKFORD[(ts >> 45u64) & 0x1Fu64]
+    dst[1] = CROCKFORD[(ts >> 40u64) & 0x1Fu64]
+    dst[2] = CROCKFORD[(ts >> 35u64) & 0x1Fu64]
+    dst[3] = CROCKFORD[(ts >> 30u64) & 0x1Fu64]
+    dst[4] = CROCKFORD[(ts >> 25u64) & 0x1Fu64]
+    dst[5] = CROCKFORD[(ts >> 20u64) & 0x1Fu64]
+    dst[6] = CROCKFORD[(ts >> 15u64) & 0x1Fu64]
+    dst[7] = CROCKFORD[(ts >> 10u64) & 0x1Fu64]
+    dst[8] = CROCKFORD[(ts >> 5u64) & 0x1Fu64]
+    dst[9] = CROCKFORD[ts & 0x1Fu64]
+
+    let rhi = hi & 0xFFFFu64
+    dst[10] = CROCKFORD[(rhi >> 11u64) & 0x1Fu64]
+    dst[11] = CROCKFORD[(rhi >> 6u64) & 0x1Fu64]
+    dst[12] = CROCKFORD[(rhi >> 1u64) & 0x1Fu64]
+    dst[13] = CROCKFORD[((rhi & 1u64) << 4u64) | (lo >> 60u64)]
+    dst[14] = CROCKFORD[(lo >> 55u64) & 0x1Fu64]
+    dst[15] = CROCKFORD[(lo >> 50u64) & 0x1Fu64]
+    dst[16] = CROCKFORD[(lo >> 45u64) & 0x1Fu64]
+    dst[17] = CROCKFORD[(lo >> 40u64) & 0x1Fu64]
+    dst[18] = CROCKFORD[(lo >> 35u64) & 0x1Fu64]
+    dst[19] = CROCKFORD[(lo >> 30u64) & 0x1Fu64]
+    dst[20] = CROCKFORD[(lo >> 25u64) & 0x1Fu64]
+    dst[21] = CROCKFORD[(lo >> 20u64) & 0x1Fu64]
+    dst[22] = CROCKFORD[(lo >> 15u64) & 0x1Fu64]
+    dst[23] = CROCKFORD[(lo >> 10u64) & 0x1Fu64]
+    dst[24] = CROCKFORD[(lo >> 5u64) & 0x1Fu64]
+    dst[25] = CROCKFORD[lo & 0x1Fu64]
+}
+
+/// Format a ULID as a 26-character Crockford Base32 `str`.
+pub fn Ulid.to_str(u: Ulid) -> str {
+    let buf: [u8; 26] = [0u8; 26]
+    u.write_into(mut buf)
+    bytes_ascii_to_str(buf)
+}
+
+/// Parse a 26-character Crockford Base32 ULID from ASCII bytes (branchless 256-byte LUT, zero allocs).
+/// Case-insensitive; maps `I`/`L` -> `1` and `O` -> `0` per Crockford spec; rejects overflow (`> 7ZZZ...`).
+@overflow(wrap)
+pub fn Ulid.parse_bytes(raw: [u8]) -> Ulid fails { ParseError } {
+    if raw.len() != 26u64 { fail ParseError.InvalidLength { got: raw.len() } }
+    let c0 = CROCKFORD_LUT[raw[0].to_u64()]
+    if c0 == 0xFFu8 { fail ParseError.InvalidChar { index: 0u64, byte: raw[0] } }
+    if c0 > 7u8 { fail ParseError.Overflow }
+
+    let c1 = CROCKFORD_LUT[raw[1].to_u64()]
+    let c2 = CROCKFORD_LUT[raw[2].to_u64()]
+    let c3 = CROCKFORD_LUT[raw[3].to_u64()]
+    let c4 = CROCKFORD_LUT[raw[4].to_u64()]
+    let c5 = CROCKFORD_LUT[raw[5].to_u64()]
+    let c6 = CROCKFORD_LUT[raw[6].to_u64()]
+    let c7 = CROCKFORD_LUT[raw[7].to_u64()]
+    let c8 = CROCKFORD_LUT[raw[8].to_u64()]
+    let c9 = CROCKFORD_LUT[raw[9].to_u64()]
+    let c10 = CROCKFORD_LUT[raw[10].to_u64()]
+    let c11 = CROCKFORD_LUT[raw[11].to_u64()]
+    let c12 = CROCKFORD_LUT[raw[12].to_u64()]
+    let c13 = CROCKFORD_LUT[raw[13].to_u64()]
+    let c14 = CROCKFORD_LUT[raw[14].to_u64()]
+    let c15 = CROCKFORD_LUT[raw[15].to_u64()]
+    let c16 = CROCKFORD_LUT[raw[16].to_u64()]
+    let c17 = CROCKFORD_LUT[raw[17].to_u64()]
+    let c18 = CROCKFORD_LUT[raw[18].to_u64()]
+    let c19 = CROCKFORD_LUT[raw[19].to_u64()]
+    let c20 = CROCKFORD_LUT[raw[20].to_u64()]
+    let c21 = CROCKFORD_LUT[raw[21].to_u64()]
+    let c22 = CROCKFORD_LUT[raw[22].to_u64()]
+    let c23 = CROCKFORD_LUT[raw[23].to_u64()]
+    let c24 = CROCKFORD_LUT[raw[24].to_u64()]
+    let c25 = CROCKFORD_LUT[raw[25].to_u64()]
+
+    let bad = c1 | c2 | c3 | c4 | c5 | c6 | c7 | c8 | c9
+        | c10 | c11 | c12 | c13 | c14 | c15 | c16 | c17
+        | c18 | c19 | c20 | c21 | c22 | c23 | c24 | c25
+    if (bad & 0x80u8) != 0u8 { fail find_first_bad_crockford(raw) }
+
+    let ts = (c0.to_u64() << 45u64)
+        | (c1.to_u64() << 40u64)
+        | (c2.to_u64() << 35u64)
+        | (c3.to_u64() << 30u64)
+        | (c4.to_u64() << 25u64)
+        | (c5.to_u64() << 20u64)
+        | (c6.to_u64() << 15u64)
+        | (c7.to_u64() << 10u64)
+        | (c8.to_u64() << 5u64)
+        | c9.to_u64()
+
+    let rhi16 = (c10.to_u64() << 11u64)
+        | (c11.to_u64() << 6u64)
+        | (c12.to_u64() << 1u64)
+        | (c13.to_u64() >> 4u64)
+
+    let lo = ((c13.to_u64() & 0xFu64) << 60u64)
+        | (c14.to_u64() << 55u64)
+        | (c15.to_u64() << 50u64)
+        | (c16.to_u64() << 45u64)
+        | (c17.to_u64() << 40u64)
+        | (c18.to_u64() << 35u64)
+        | (c19.to_u64() << 30u64)
+        | (c20.to_u64() << 25u64)
+        | (c21.to_u64() << 20u64)
+        | (c22.to_u64() << 15u64)
+        | (c23.to_u64() << 10u64)
+        | (c24.to_u64() << 5u64)
+        | c25.to_u64()
+
+    Ulid.from_parts(ts, rhi16, lo)
+}
+
+/// Parse a 26-character Crockford Base32 ULID from `str`. Strictly zero heap allocations.
+pub fn Ulid.parse(s: str) -> Ulid fails { ParseError } {
+    let b: [u8] = s
+    Ulid.parse_bytes(b)?
+}
+
+// ---------------------------------------------------------------------------
+// Monotonic ULID Generator (80-bit random increment on same-ms collisions)
+// ---------------------------------------------------------------------------
+
+@derive(std.Copy)
+pub struct MonotonicUlid {
+    priv last_ms: u64,
+    priv last_rhi: u64,
+    priv last_rlo: u64,
+    priv initialized: bool,
+}
+
+pub fn MonotonicUlid.new() -> MonotonicUlid {
+    MonotonicUlid { last_ms: 0u64, last_rhi: 0u64, last_rlo: 0u64, initialized: false }
+}
+
+/// Generate the next strictly monotonic ULID for explicit `(unix_ms, rand_hi16, rand_lo64)`.
+pub fn MonotonicUlid.next_at(
+    mut g: MonotonicUlid,
+    unix_ms: u64,
+    rand_hi16: u64,
+    rand_lo64: u64,
+) -> Ulid fails { ClockOverflow } {
+    let ms = unix_ms & 0x0000_FFFF_FFFF_FFFFu64
+    if !g.initialized || ms > g.last_ms {
+        g.initialized = true
+        g.last_ms = ms
+        g.last_rhi = rand_hi16 & 0xFFFFu64
+        g.last_rlo = rand_lo64
+        return Ulid.from_parts(g.last_ms, g.last_rhi, g.last_rlo)
+    }
+    if g.last_rlo < 0xFFFF_FFFF_FFFF_FFFFu64 {
+        g.last_rlo += 1u64
+    } else if g.last_rhi < 0xFFFFu64 {
+        g.last_rlo = 0u64
+        g.last_rhi += 1u64
+    } else {
+        fail ClockOverflow {}
+    }
+    Ulid.from_parts(g.last_ms, g.last_rhi, g.last_rlo)
+}
+
+/// Generate the next strictly monotonic ULID using `std.sys.Clock` and `std.sys.Random`.
+pub fn MonotonicUlid.next(mut g: MonotonicUlid) -> Ulid needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno, ClockOverflow } {
+    let ms = wall_ms()
+    let r = std.sys.Random.bytes(10u64)?
+    let b = r.view_of()
+    let rand_hi16 = (b[0].to_u64() << 8u64) | b[1].to_u64()
+    let rand_lo64 = load_be64(b, 2u64)
+    g.next_at(ms, rand_hi16, rand_lo64)?
+}
+
+// ---------------------------------------------------------------------------
+// NanoID (URL-safe 64-char alphabet — zero modulo bias)
+// ---------------------------------------------------------------------------
+
+/// Generate a NanoID of length `len` using the standard 64-char URL-safe alphabet (`_-0-9a-zA-Z`).
+pub fn nanoid(len: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    if len == 0u64 { return "" }
+    let r = std.sys.Random.bytes(len)?
+    let rb = r.view_of()
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        out.push_byte(NANOID_ALPHABET[(rb[i] & 63u8).to_u64()])
+    }
+    bytes_ascii_to_str(out.view_of())
+}
+
+/// Generate a default 21-character NanoID (126 bits of entropy).
+pub fn nanoid21() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    nanoid(21u64)?
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Benchmarks (`blood bench`) — black_box inputs prevent hoisting
+// ---------------------------------------------------------------------------
+
+pub fn bench_uuid_parse(mut b: std.perf.Bencher) -> u64 {
+    let raw: [u8; 36] = [
+        '0', '1', '9', '4', 'b', '8', 'f', '2', '-', '7', 'c', '3', 'a', '-', '7', 'd', '1', 'e',
+        '-', '9', 'a', '4', 'b', '-', '6', 'c', '2', 'd', '8', 'e', '1', 'f', '0', 'a', '3', 'b',
+    ]
+    let acc: u64 = 0u64
+    while b.step() {
+        raw[35] = HEX_LOWER[acc & 0xFu64]
+        let u = try { Uuid.parse_bytes(raw)? } catch { ParseError.InvalidLength { .. } | ParseError.InvalidChar { .. } | ParseError.InvalidHyphen { .. } | ParseError.Overflow => NIL }
+        acc = acc.wrapping_add(u.hi ^ u.lo)
+    }
+    acc
+}
+
+pub fn bench_uuid_format_zero_alloc(mut b: std.perf.Bencher) -> u64 {
+    let buf: [u8; 36] = [0u8; 36]
+    let acc: u64 = 0x0194b8f2_7c3a_7d1eu64
+    while b.step() {
+        let u = Uuid { hi: acc.black_box(), lo: (acc ^ 0x9a4b_6c2d8e1f0a3bu64).black_box() }
+        u.write_hyphenated(mut buf)
+        acc = acc.wrapping_add(buf[0].to_u64() + buf[19].to_u64() + buf[35].to_u64())
+    }
+    acc
+}
+
+pub fn bench_ulid_parse(mut b: std.perf.Bencher) -> u64 {
+    let raw: [u8; 26] = [
+        '0', '1', 'A', 'R', 'Z', '3', 'N', 'D', 'E', 'K', 'T', 'S', 'V', '4', 'R', 'R', 'F', 'F',
+        'Q', '6', '9', 'G', '5', 'F', 'A', 'V',
+    ]
+    let acc: u64 = 0u64
+    while b.step() {
+        raw[25] = CROCKFORD[acc & 0x1Fu64]
+        let u = try { Ulid.parse_bytes(raw)? } catch { ParseError.InvalidLength { .. } | ParseError.InvalidChar { .. } | ParseError.InvalidHyphen { .. } | ParseError.Overflow => Ulid { hi: 0u64, lo: 0u64 } }
+        acc = acc.wrapping_add(u.hi ^ u.lo)
+    }
+    acc
+}
+
+pub fn bench_ulid_format_zero_alloc(mut b: std.perf.Bencher) -> u64 {
+    let buf: [u8; 26] = [0u8; 26]
+    let acc: u64 = 1_735_000_000_000u64
+    while b.step() {
+        let u = Ulid.from_parts(acc.black_box(), 0xABCDu64, (acc ^ 0x0123_4567_89AB_CDEFu64).black_box())
+        u.write_into(mut buf)
+        acc = acc.wrapping_add(buf[0].to_u64() + buf[13].to_u64() + buf[25].to_u64())
+    }
+    acc
+}
+
+pub fn bench_uuid_v7_monotonic(mut b: std.perf.Bencher) -> u64 {
+    let gen = MonotonicV7.new()
+    let ms: u64 = 1_735_000_000_000u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let u = gen.next_at(ms, 0x123u64, acc)
+        acc = acc.wrapping_add(u.hi ^ u.lo)
+    }
+    acc
+}
+
+pub fn bench_uuid_v5_sha1(mut b: std.perf.Bencher) -> u64 {
+    let name: [u8] = "www.example.com"
+    let acc: u64 = 0u64
+    while b.step() {
+        let u = Uuid.v5(NS_DNS, name)
+        acc = acc.wrapping_add(u.hi ^ u.lo)
+    }
+    acc
+}
