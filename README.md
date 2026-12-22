@@ -4,7 +4,7 @@ High-performance, zero-allocation **UUID** (RFC 9562 v4 / v5 / v7 + `MonotonicV7
 
 ## Why `uuid`?
 
-- **Sub-12ns zero-allocation parsing & formatting** — branchless 256-byte lookup tables for Hex and Crockford Base32 (`write_hyphenated`, `write_simple`, `parse_bytes`, `Ulid.write_bytes`, `Ulid.parse_bytes`), verified with Blood's `@budget(max_heap_allocs: 0)` in tests.
+- **Sub-12ns zero-allocation parsing & formatting** — branchless 256-byte lookup tables for Hex and Crockford Base32 (`write_hyphenated`, `write_simple`, `parse_bytes`, `Ulid.write_into`, `Ulid.parse_bytes`), verified with Blood's `@budget(max_heap_allocs: 0)` in tests.
 - **16-byte inline value types (`hi: u64, lo: u64`)** — big-endian layout so derived `std.Ord` matches exact canonical lexicographic and chronological ordering for UUIDv7 and ULID.
 - **Effect-typed & deterministically testable** — parsing, formatting, and UUIDv5 are pure (zero `needs`); random and time constructors declare `needs { std.sys.Random }` / `needs { std.sys.Clock }`, letting tests inject `provide { std.sys.Clock.Fixed, std.sys.Random.Fixed }`.
 - **Zero external dependencies**, `0` `blood lint` findings, property-tested with `std.Tape`.
@@ -64,7 +64,7 @@ pub fn main() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std
 
     // ULID (Crockford Base32, 26 chars, zero-cost conversion to/from Uuid)
     let ulid = uuid.Ulid.new()?
-    let nano = uuid.nanoid()?
+    let nano = uuid.nanoid21()?
 
     std.sys.Stdio.write_out("v7=$id7 v4=$id4 v5=$dns ulid=$ulid nano=$nano eq=${parsed == id7}\n")?
 }
@@ -83,7 +83,7 @@ pub fn main() needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std
 | `Uuid.to_str`, `Uuid.to_simple_str` | String formatters |
 | `uuid.MonotonicV7` | Strictly monotonic UUIDv7 generator (`next`, `next_at`) |
 | `uuid.Ulid`, `uuid.MonotonicUlid` | 16-byte inline ULID with Crockford Base32 parse/format & overflow-checked monotonicity |
-| `uuid.nanoid`, `uuid.nanoid_len` | URL-safe 64-symbol NanoID (`needs { std.sys.Random }`) |
+| `uuid.nanoid21`, `uuid.nanoid` | URL-safe 64-symbol NanoID (`needs { std.sys.Random }`) |
 
 ## License
 
