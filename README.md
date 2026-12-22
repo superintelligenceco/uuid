@@ -1,8 +1,8 @@
-# blood-uuid
+# uuid (Blood)
 
 High-performance, zero-allocation **UUID** (RFC 9562 v4 / v5 / v7 + `MonotonicV7`), **ULID** (Crockford Base32 + `MonotonicUlid`), and **NanoID** library written in pure **Blood**.
 
-## Why `blood-uuid`?
+## Why `uuid`?
 
 - **Sub-12ns zero-allocation parsing & formatting** — branchless 256-byte lookup tables for Hex and Crockford Base32 (`write_hyphenated`, `write_simple`, `parse_bytes`, `Ulid.write_bytes`, `Ulid.parse_bytes`), verified with Blood's `@budget(max_heap_allocs: 0)` in tests.
 - **16-byte inline value types (`hi: u64, lo: u64`)** — big-endian layout so derived `std.Ord` matches exact canonical lexicographic and chronological ordering for UUIDv7 and ULID.
@@ -13,7 +13,7 @@ High-performance, zero-allocation **UUID** (RFC 9562 v4 / v5 / v7 + `MonotonicV7
 
 Measured on Linux `aarch64` (4-core ARM, Blood `v0.0.19 -O3` via `blood bench --samples 25`, Python `3.9.25`, Bun `1.4.2`):
 
-| Operation | `blood-uuid` (Blood `-O3`) | Python 3.9 `uuid` | Bun 1.4.2 |
+| Operation | `uuid` (Blood `-O3`) | Python 3.9 `uuid` | Bun 1.4.2 |
 | --- | ---: | ---: | ---: |
 | UUID parse (36-byte hyphenated, 0 alloc) | **11.1 ns** (~90M/s) | 1,736 ns (**156x slower**) | 4,363 ns (JS BigInt) |
 | UUID format (zero-alloc `write_hyphenated`) | **6.7 ns** (~148M/s) | 1,401 ns (`str(u)`, **208x slower**) | 1,897 ns (JS string) |
@@ -30,10 +30,10 @@ blood check && blood lint && blood test && blood bench --samples 25
 
 ## Installation
 
-Add `blood-uuid` directly from GitHub:
+Add `uuid` directly from GitHub:
 
 ```sh
-blood pkg add github:superintelligenceco/blood-uuid@v0.1.0
+blood pkg add github:superintelligenceco/uuid@v0.1.0
 ```
 
 ## Quick Start
