@@ -33,6 +33,10 @@ blood check && blood lint && blood test && blood bench --samples 25
 Add `uuid` directly from GitHub:
 
 ```sh
+# Full library (UUIDv4/v7, ULID, NanoID + pure parse/format/v5):
+blood pkg add github:superintelligenceco/uuid@v0.1.0 --caps=Clock --caps=Random
+
+# Pure zero-capability mode (parse, format, UUIDv5, from_parts — zero OS permissions):
 blood pkg add github:superintelligenceco/uuid@v0.1.0
 ```
 
