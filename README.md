@@ -1,5 +1,7 @@
 # uuid (Blood)
 
+[![BloodPkg](https://bloodpkg.org/badge/superintelligenceco/uuid.svg)](https://bloodpkg.org/pkg/superintelligenceco/uuid/)
+
 High-performance, zero-allocation **UUID** (RFC 9562 v4 / v5 / v7 + `MonotonicV7`), **ULID** (Crockford Base32 + `MonotonicUlid`), and **NanoID** library written in pure **Blood**.
 
 ## Why `uuid`?
